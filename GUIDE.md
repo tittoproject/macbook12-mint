@@ -33,6 +33,7 @@ A 2017 12-inch MacBook (MacBook10,1) running LMDE 7 "Gigi" (Debian 13 base) with
 | Drivers & hardware | Keyboard backlight (sleep, F5/F6 keys) | Works (F5/F6 confirmed after reboots, 2 Dec 2026) | Sleep hook; udev rule restarting UPower once the backlight exists | `keylight` |
 | Drivers & hardware | Battery charge limit | Works | applesmc-next (DKMS) | `battery` |
 | Drivers & hardware | Speakers and headphone jack | Works | Patched Cirrus driver (fanks/macbook12-linux) | `audio` |
+| Drivers & hardware | Built-in microphone | Works (3 Dec 2026) | Cirrus codec, tested with the patched audio driver installed | `audio` |
 | Drivers & hardware | Bluetooth | Works | Patched hci\_uart driver (fanks/macbook12-linux) | `bluetooth` |
 | Drivers & hardware | FaceTime HD camera | Works (22 Nov 2026) | facetimehd driver (DKMS) + Apple firmware | `camera` |
 | Drivers & hardware | Display scaling | Works | Fractional scaling in Cinnamon or GNOME | — |
@@ -140,7 +141,7 @@ applesmc-next 0.1.6 is installed through DKMS, so it rebuilds itself on kernel u
 
 ### Speakers, headphones and Bluetooth
 
-The guide scripts build replacement modules (Cirrus codec for audio, hci\_uart for Bluetooth) from Debian's exact kernel source. The patched audio driver drives both the speakers and the headphone jack. Two patches to `scripts/lib/kernel.py` let the scripts run here; they are kept on a local `local-fixes` branch:
+The guide scripts build replacement modules (Cirrus codec for audio, hci\_uart for Bluetooth) from Debian's exact kernel source. The patched audio driver drives both the speakers and the headphone jack. The built-in microphone works too (tested 3 Dec 2026 with `arecord` and in the Sound settings); a headset microphone on the jack has not been tested. Two patches to `scripts/lib/kernel.py` let the scripts run here; they are kept on a local `local-fixes` branch:
 
 - **Distro check:** accept any system whose `/etc/debian_version` starts with 13 (LMDE 7 as well as Debian 13), instead of requiring `ID=debian`.
 - **Secure Boot check:** treat `mokutil` failing with "This system doesn't support Secure Boot" as Secure Boot off. The 2017 MacBook has no Secure Boot.
