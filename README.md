@@ -100,11 +100,20 @@ The first time you run it, it adds itself to the app menu as **MacBook Setup**. 
 - open the trackpad curve window
 - set the keyboard light timeout (0–300 s, 0 = never)
 
+<p>
+  <img src="docs/images/setup-gui.png" alt="MacBook Setup main window" width="420">
+  <img src="docs/images/battery-limit.png" alt="Battery charge limit window" width="330">
+</p>
+
+<img src="docs/images/setup-steps.png" alt="Setup steps window with a checkbox for each step" width="640">
+
 ## Helper tools
 
 Both tools are installed to `/usr/local/bin` by their setup steps.
 
 **`macbook-trackpad`** (X11/Cinnamon) applies a custom libinput acceleration curve through `xinput`. It's precise for slow movements and gives more travel for fast swipes. It's reapplied automatically after login, sleep and trackpad reconnects.
+
+<img src="docs/images/trackpad-curve.png" alt="Trackpad curve window with sliders for slow, medium and fast movements" width="480">
 
 ```sh
 macbook-trackpad gui                    # on/off, three sliders

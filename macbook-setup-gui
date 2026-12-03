@@ -67,7 +67,7 @@ choose_steps() {
         FALSE camera    "Drivers & hardware"  "FaceTime HD camera" \
         FALSE trackpad  "Utilities"           "Mac-like trackpad curve" \
         FALSE keyidle   "Utilities"           "Keyboard light off after inactivity, like a Mac" \
-        FALSE grubtheme "Utilities"           "Linux Mint boot menu theme, large text" \
+        FALSE grubtheme "Utilities"           "Linux Mint boot menu theme, large text; larger login window" \
         FALSE rebuild   "Maintenance"         "After a kernel update: rebuild speakers and Bluetooth") || return
     [[ -n "$picked" ]] || return
     local cmd
