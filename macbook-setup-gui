@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# macbook-setup-gui — simple windows (Zenity) around macbook-setup.sh
+#
+# Steps that change the system run in a terminal window, so sudo prompts,
+# progress and warnings stay visible. Status, the battery limit and the
+# trackpad curve have their own windows. On first start it adds itself to the
+# app menu as "MacBook Setup".
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SETUP="$HERE/macbook-setup.sh"
+SELF="$HERE/$(basename "${BASH_SOURCE[0]}")"
+TITLE="MacBook Setup"
+MENU_ENTRY="$HOME/.local/share/applications/macbook-setup.desktop"
+TRACKPAD=/usr/local/bin/macbook-trackpad
+
+command -v zenity >/dev/null || { echo "zenity is needed: sudo apt install zenity" >&2; exit 1; }
+[[ -f "$SETUP" ]] || { zenity --error --title="$TITLE" --text="macbook-setup.sh not found next to this program:\n$HERE"; exit 1; }
+
+# ---- app menu entry (kept pointing to wherever this folder is) ----
+install_menu_entry() {
+    local want
+    want="[Desktop Entry]
+Type=Application
+Name=MacBook Setup
+Comment=Hardware setup for the 12-inch MacBook (2017) on Linux
+Exec=bash \"$SELF\"
+Icon=preferences-system
+Terminal=false
+Categories=System;Settings;"
+    if [[ ! -f "$MENU_ENTRY" ]] || [[ "$(cat "$MENU_ENTRY")" != "$want" ]]; then
+        mkdir -p "$(dirname "$MENU_ENTRY")"
+        printf '%s\n' "$want" > "$MENU_ENTRY"
+    fi
+}
+
+# ---- run a command line in a terminal window that stays open at the end ----
+run_in_terminal() {
+    local cmd="$1" wrapped
+    wrapped="cd $(printf '%q' "$HERE") && $cmd; echo; read -rp 'Done. Press Enter to close this window. '"
+    if command -v gnome-terminal >/dev/null; then
+        gnome-terminal --wait --title="$TITLE" -- bash -c "$wrapped"
+    elif command -v kgx >/dev/null; then
+        kgx --title="$TITLE" -- bash -c "$wrapped"
+    elif command -v x-terminal-emulator >/dev/null; then
+        x-terminal-emulator -e bash -c "$wrapped"
+    elif command -v xterm >/dev/null; then
+        xterm -T "$TITLE" -e bash -c "$wrapped"
+    else
+        zenity --error --title="$TITLE" --text="No terminal program found to run:\n$cmd"
+    fi
+}
+
+# ---- 1. setup steps ----
+choose_steps() {
+    local picked
+    picked=$(zenity --list --checklist --title="$TITLE - setup steps" --width=760 --height=680 \
+        --text="Pick the steps to run. They run in a terminal window and ask for your password.\nEach step skips what is already done, so re-running is safe." \
+        --column="Run" --column="Step" --column="Group" --column="What it does" --hide-column=2 --print-column=2 --separator=" " \
+        FALSE all       "Everything"          "All drivers, hardware fixes and utilities below" \
+        FALSE suspend   "Drivers & hardware"  "Deep sleep, lid close, SSD and boot settings, Wi-Fi sleep fix" \
+        FALSE keylight  "Drivers & hardware"  "Keyboard backlight off during sleep, F5/F6 keys at every login" \
+        FALSE battery   "Drivers & hardware"  "Battery charge limit, 80% (other values: main window)" \
+        FALSE audio     "Drivers & hardware"  "Speakers and headphones (patched driver)" \
+        FALSE bluetooth "Drivers & hardware"  "Bluetooth (patched driver)" \
+        FALSE camera    "Drivers & hardware"  "FaceTime HD camera" \
+        FALSE trackpad  "Utilities"           "Mac-like trackpad curve" \
+        FALSE keyidle   "Utilities"           "Keyboard light off after inactivity, like a Mac" \
+        FALSE grubtheme "Utilities"           "Linux Mint boot menu theme, large text" \
+        FALSE rebuild   "Maintenance"         "After a kernel update: rebuild speakers and Bluetooth") || return
+    [[ -n "$picked" ]] || return
+    local cmd
+    if [[ " $picked " == *" all "* ]]; then
+        cmd="bash ./macbook-setup.sh"
+    else
+        # shellcheck disable=SC2086  # $picked is a list of step names
+        cmd="bash ./macbook-setup.sh $picked"
+    fi
+    run_in_terminal "$cmd"
+    zenity --info --title="$TITLE" --width=420 \
+        --text="If speakers, Bluetooth or the boot settings were changed: save your work, then <b>shut down fully</b> (not restart) and power on."
+}
+
+# ---- 2. status ----
+show_status() {
+    bash "$SETUP" status 2>&1 | sed 's/\x1b\[[0-9;]*m//g' \
+        | zenity --text-info --title="$TITLE - status" --width=760 --height=620 --font="Monospace 10"
+}
+
+# ---- 3. battery limit ----
+battery_limit() {
+    local now limit
+    now=$(cat /sys/class/power_supply/BAT0/charge_control_end_threshold 2>/dev/null || echo 80)
+    limit=$(zenity --scale --title="$TITLE - battery limit" --width=420 \
+        --text="Stop charging at this level (now: ${now}%).\n80% is gentle on the battery; 100% for a full charge before a trip." \
+        --min-value=50 --max-value=100 --step=5 --value="$now") || return
+    [[ "$limit" == "$now" ]] && return
+    run_in_terminal "bash ./macbook-setup.sh battery $limit"
+}
+
+# ---- 4. trackpad curve ----
+trackpad_curve() {
+    if [[ "${XDG_SESSION_TYPE:-}" != x11 ]]; then
+        if [[ -x "$HOME/.local/bin/trackpad-curve" ]]; then
+            "$HOME/.local/bin/trackpad-curve" &
+        else
+            zenity --info --title="$TITLE" --text="On GNOME (Wayland) the trackpad curve uses the Trackpad Curve app.\nInstall it with the 'Mac-like trackpad curve' setup step."
+        fi
+        return
+    fi
+    if [[ ! -x "$TRACKPAD" ]] || ! cmp -s "$HERE/macbook-trackpad" "$TRACKPAD"; then
+        zenity --question --title="$TITLE" --width=420 \
+            --text="The trackpad curve is not installed, or a newer version is here. Install it now?\n(It keeps the curve applied after login and sleep.)" \
+            && run_in_terminal "bash ./macbook-setup.sh trackpad"
+    fi
+    # Open the window from the copy next to this program, so it is always the latest
+    local err
+    if ! err=$(python3 "$HERE/macbook-trackpad" gui 2>&1); then
+        zenity --error --title="$TITLE" --width=460 --text="The trackpad curve window could not open:\n\n${err:0:600}"
+    fi
+}
+
+# ---- 5. keyboard light timeout ----
+keylight_timeout() {
+    local tool=/usr/local/bin/macbook-keylight now new
+    if ! systemctl is-enabled --quiet macbook-keylight.service 2>/dev/null; then
+        zenity --question --title="$TITLE" --width=420 \
+            --text="The keyboard light timeout is not installed yet. Install it now?" || return
+        run_in_terminal "bash ./macbook-setup.sh keyidle"
+        systemctl is-enabled --quiet macbook-keylight.service 2>/dev/null || return
+    fi
+    now=$("$tool" status 2>/dev/null | awk '/^Timeout/{print $2}')
+    new=$(zenity --scale --title="$TITLE - keyboard light" --width=460 \
+        --text="Turn the keyboard light off after this many seconds without typing or using the trackpad.\nIt comes back at the first keypress or touch. 0 = never turn it off." \
+        --min-value=0 --max-value=300 --step=5 --value="${now:-30}") || return
+    [[ "$new" == "$now" ]] && return
+    if pkexec "$tool" timeout "$new" >/dev/null 2>&1; then
+        zenity --info --title="$TITLE" --width=360 --text="Keyboard light: off after $new seconds$([[ "$new" == 0 ]] && echo ' (never)')."
+    else
+        zenity --error --title="$TITLE" --text="Could not change the setting (password dialog cancelled?)."
+    fi
+}
+
+# ---- main window ----
+install_menu_entry
+while true; do
+    choice=$(zenity --list --title="$TITLE" --width=560 --height=380 \
+        --text="12-inch MacBook (2017) on Linux" \
+        --column="Id" --column="Action" --hide-column=1 --print-column=1 \
+        steps    "Run setup steps…" \
+        status   "Show status" \
+        battery  "Battery charge limit…" \
+        trackpad "Trackpad curve…" \
+        keylight "Keyboard light timeout…" \
+        quit     "Quit") || exit 0
+    case "$choice" in
+        steps)    choose_steps ;;
+        status)   show_status ;;
+        battery)  battery_limit ;;
+        trackpad) trackpad_curve ;;
+        keylight) keylight_timeout ;;
+        quit|"")  exit 0 ;;
+    esac
+done

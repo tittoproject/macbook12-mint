@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""macbook-keylight: Mac-like keyboard backlight timeout.
+
+Fades the keyboard backlight out after a while without typing or trackpad use,
+and back in at the first keypress or touch, to the level that was set before
+(F5/F6). If the light was switched off by hand, it stays off. Runs as a system
+service (reading input devices needs root); works on any desktop.
+
+Commands:
+  macbook-keylight run              the service itself (started by systemd)
+  macbook-keylight timeout SECONDS  set the timeout (0 = never turn off); needs root
+  macbook-keylight status           show the setting and the light's state
+"""
+import os
+import select
+import sys
+import time
+from pathlib import Path
+
+CONF = Path(os.environ.get("KEYLIGHT_CONF", "/etc/macbook-keylight.conf"))
+LEDS = Path(os.environ.get("KEYLIGHT_LEDS", "/sys/class/leds"))
+INPUT = Path(os.environ.get("KEYLIGHT_INPUT", "/sys/class/input"))
+DEV = Path(os.environ.get("KEYLIGHT_DEV", "/dev/input"))
+DEVICE_NAMES = ("Apple SPI Keyboard", "Apple SPI Touchpad")
+DEFAULT_TIMEOUT = 30
+FADE_STEPS, FADE_SECONDS = 8, 0.4
+RESCAN_SECONDS = 15
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def led():
+    for p in sorted(LEDS.glob("*kbd_backlight*")):
+        if (p / "brightness").exists():
+            return p
+    return None
+
+
+def read_int(path, default=0):
+    try:
+        return int(Path(path).read_text().strip())
+    except (OSError, ValueError):
+        return default
+
+
+def timeout():
+    try:
+        for line in CONF.read_text().splitlines():
+            k, _, v = line.partition("=")
+            if k.strip() == "TIMEOUT":
+                return max(0, int(v))
+    except (OSError, ValueError):
+        pass
+    return DEFAULT_TIMEOUT
+
+
+def set_level(light, value):
+    try:
+        (light / "brightness").write_text(str(value))
+    except OSError as e:
+        log(f"cannot set brightness: {e}")
+
+
+def fade(light, start, end):
+    for i in range(1, FADE_STEPS + 1):
+        set_level(light, round(start + (end - start) * i / FADE_STEPS))
+        time.sleep(FADE_SECONDS / FADE_STEPS)
+
+
+def input_devices():
+    """event devices of the built-in keyboard and trackpad"""
+    found = []
+    for ev in sorted(INPUT.glob("event*")):
+        try:
+            name = (ev / "device" / "name").read_text().strip()
+        except OSError:
+            continue
+        if name in DEVICE_NAMES:
+            found.append(DEV / ev.name)
+    return found
+
+
+def cmd_run(_):
+    fds, last_scan = {}, 0.0
+    last_input = time.monotonic()
+    dimmed_from = None            # level we faded out from; None while the light is ours to leave alone
+    while True:
+        now = time.monotonic()
+        if now - last_scan > RESCAN_SECONDS or not fds:
+            wanted = set(map(str, input_devices()))
+            for path in list(fds):
+                if path not in wanted:
+                    os.close(fds.pop(path))
+            for path in wanted - set(fds):
+                try:
+                    fds[path] = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                except OSError as e:
+                    log(f"cannot open {path}: {e}")
+            last_scan = now
+        light = led()
+        wait = 1.0 if fds else RESCAN_SECONDS
+        ready = select.select(list(fds.values()), [], [], wait)[0] if fds else (time.sleep(wait) or [])
+        active = False
+        for fd in ready:
+            try:
+                while os.read(fd, 4096):
+                    active = True
+            except BlockingIOError:
+                pass
+            except OSError:          # device went away (e.g. after sleep); rescan
+                last_scan = 0
+        now = time.monotonic()
+        if light is None:
+            continue
+        if active:
+            last_input = now
+            if dimmed_from is not None:
+                current = read_int(light / "brightness")
+                if current == 0:      # still dark as we left it: bring it back
+                    fade(light, 0, dimmed_from)
+                dimmed_from = None
+            continue
+        limit = timeout()
+        if limit and dimmed_from is None and now - last_input >= limit:
+            current = read_int(light / "brightness")
+            if current > 0:
+                fade(light, current, 0)
+                dimmed_from = current
+            else:
+                last_input = now      # already off (by hand): nothing to restore later
+
+
+def cmd_timeout(args):
+    if len(args) != 1 or not args[0].isdigit():
+        sys.exit("usage: macbook-keylight timeout SECONDS   (0 = never turn off)")
+    if os.geteuid() != 0:
+        sys.exit("macbook-keylight: setting the timeout needs root (sudo or pkexec)")
+    CONF.write_text(f"# Keyboard backlight timeout in seconds (0 = never turn off)\nTIMEOUT={int(args[0])}\n")
+    print(f"Timeout set to {int(args[0])} s" + (" (never turn off)" if int(args[0]) == 0 else ""))
+
+
+def cmd_status(_):
+    t = timeout()
+    light = led()
+    print(f"Timeout:  {t} s" + ("  (never turn off)" if t == 0 else "") + f"  [{CONF}]")
+    if light:
+        print(f"Light:    {light.name}, brightness {read_int(light / 'brightness')} of {read_int(light / 'max_brightness')}")
+    else:
+        print("Light:    keyboard backlight not found")
+    devs = input_devices()
+    print("Watching: " + (", ".join(d.name for d in devs) if devs else "built-in keyboard/trackpad not found"))
+
+
+COMMANDS = {"run": cmd_run, "timeout": cmd_timeout, "status": cmd_status}
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        print(__doc__.strip())
+        sys.exit(0 if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help", "help") else 2)
+    try:
+        COMMANDS[sys.argv[1]](sys.argv[2:])
+    except KeyboardInterrupt:
+        pass
