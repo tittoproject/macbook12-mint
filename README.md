@@ -149,7 +149,7 @@ Never unload or reload the audio driver while the system is running (`rmmod`, `m
 | --- | --- |
 | Closing the lid doesn't suspend while some Electron apps are running (they hold a sleep inhibitor) | Use `systemctl suspend -i`, for example on a keyboard shortcut |
 | Keys and trackpad don't wake the Mac from deep sleep (they're powered off) | Open the lid or press the power button |
-| *Suspend* from the power menu, with the lid open, sometimes wakes up within seconds (LMDE) | Close the lid, pick Suspend with the keyboard, or use `systemctl suspend -i`. On Mint 27 the script installs a fix; wake the Mac with the power button if it went to sleep with the lid open |
+| *Suspend* from the power menu, with the lid open, sometimes wakes up within seconds (LMDE) | Close the lid, pick Suspend with the keyboard, or use `systemctl suspend -i`. The fix the script installs on Mint 27 did not work on LMDE. On Mint 27, wake the Mac with the power button if it went to sleep with the lid open |
 | No sound after muting the startup chime | Keep the chime on: don't set the `StartupMute` NVRAM variable |
 | Deep sleep bounces back at once on Debian 13 + GNOME | The script uses s2idle on Debian |
 | Sleep fails while an app is using the camera | Close camera apps before closing the lid |

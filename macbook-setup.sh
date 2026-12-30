@@ -210,8 +210,6 @@ HandleLidSwitch=suspend
 HandleLidSwitchExternalPower=suspend
 HandleLidSwitchDocked=ignore' || true
 
-    [[ "$OS" == debian ]] || setup_lid_wake
-
     # Apply the SSD setting now too, so it works before the next reboot
     local dev
     for dev in /sys/bus/pci/devices/*; do
@@ -240,13 +238,9 @@ options i915 enable_psr=0'; then
         sudo update-initramfs -u -k "$KERNEL"
         ok "initramfs updated"
     fi
-}
-
-# Mint and LMDE (not Debian, where the script uses s2idle)
-setup_lid_wake() {
     # Deep sleep started with the lid open ends after about 3 seconds: the lid sensor
-    # wakes the Mac (tested on Mint 27 and LMDE 7, 30 Dec 2026). With the lid closed
-    # it is left alone, so opening the lid still wakes the Mac.
+    # wakes the Mac (tested 30 Dec 2026). With the lid closed it is left alone, so
+    # opening the lid still wakes the Mac.
     put_root_file "$LID_HOOK" 755 \
 '#!/bin/sh
 # Installed by the MacBook 12 setup script.
@@ -878,11 +872,9 @@ show_status() {
     echo "    Sleep modes:      $(cat /sys/power/mem_sleep 2>/dev/null)"
     if [[ "$OS" == mint ]]; then
         echo "    Sleep setting:    $(grep -s '^MemorySleepMode=' /etc/systemd/sleep.conf.d/80-macbook12.conf || echo 'not set by this script')"
+        echo "    Lid-open sleep:   $([[ -x "$LID_HOOK" ]] && echo 'lid sensor fix installed' || echo 'fix NOT installed (run: suspend)')"
         echo "    SSD noacpi:       $(cat /sys/module/nvme/parameters/noacpi 2>/dev/null || echo '?') (Y = workaround on)"
         echo "    Panel self-refresh: $(grep -qs '^options i915 enable_psr=0' /etc/modprobe.d/80-macbook12-suspend.conf && echo 'set to off (after a reboot)' || echo 'default (workaround not installed)')"
-    fi
-    if [[ "$OS" != debian ]]; then
-        echo "    Lid-open sleep:   $([[ -x "$LID_HOOK" ]] && echo 'lid sensor fix installed' || echo 'fix NOT installed (run: suspend)')"
     fi
     if [[ "$OS" != mint ]]; then
         local p
