@@ -45,7 +45,7 @@ A 2017 12-inch MacBook (MacBook10,1) running LMDE 7 "Gigi" (Debian 13 base) with
 
 Added 30 Dec 2026. Mint 27 "Adrien" is based on Ubuntu 26.04 and runs Ubuntu's 7.0 kernel. On this Mac the stock kernel has the same two problems as Debian's: silent speakers, and Bluetooth stopping with `command 0xfc18 tx timeout` / `Reset failed (-110)`.
 
-**Status (30 Dec 2026, 7.0.0-56-generic):** sound, Bluetooth, the camera and deep sleep on lid close work (8 minutes asleep, clean wake). Sleep started with the lid open also holds with the script's lid sensor fix, see Known issues (one short check: 21 seconds, until woken with the power button; without the fix it was about 3). The charge limit can be set and reads back as 80%. Still to be checked: that charging stops at 80%, the battery drain in deep sleep, and the Mac-like trackpad curve in Mint 27's X11 session. The measurements elsewhere in this guide are from LMDE and Debian.
+**Status (30 Dec 2026, 7.0.0-56-generic):** sound, Bluetooth, the camera and deep sleep on lid close work (8 minutes asleep, clean wake). Sleep started with the lid open also holds with the script's lid sensor fix, see Known issues (one short check: 21 seconds, until woken with the power button; without the fix it was about 3). Charging stops at the 80% limit, and the Mac-like trackpad curve works in the X11 session. The battery drain in deep sleep has not been measured on Mint 27; it seems fine in use. The measurements elsewhere in this guide are from LMDE and Debian.
 
 | Part | LMDE 7 / Debian 13 | Mint 27 |
 | --- | --- | --- |

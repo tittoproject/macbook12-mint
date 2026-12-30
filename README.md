@@ -6,7 +6,7 @@ A setup script, a small GUI and two helper tools that make **Linux Mint 27**, **
 
 The 2017 12-inch MacBook can't run current macOS, and its last supported release, Ventura, no longer gets updates. With Linux it gets a supported system with security updates, and on this machine Linux feels much faster than macOS did.
 
-> Developed and used daily on LMDE 7 with Cinnamon (X11). Linux Mint 27 support is new: sound, Bluetooth, the camera, sleep and setting the charge limit were tested on one Mac on 30 Dec 2026. Other Ubuntu-based Mint versions are not supported. Debian 13 with GNOME (Wayland) is supported too, with the differences listed below. Only `MacBook10,1` is supported. The script stops on any other model.
+> Developed and used daily on LMDE 7 with Cinnamon (X11). Linux Mint 27 support is new: sound, Bluetooth, the camera, sleep, the charge limit and the trackpad curve (X11) were tested on one Mac on 30 Dec 2026. Other Ubuntu-based Mint versions are not supported. Debian 13 with GNOME (Wayland) is supported too, with the differences listed below. Only `MacBook10,1` is supported. The script stops on any other model.
 
 ## What works
 
