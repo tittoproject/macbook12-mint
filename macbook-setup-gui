@@ -117,9 +117,11 @@ def camera_state():
 def sleep_state():
     if is_mint27():
         wanted = [Path("/etc/systemd/sleep.conf.d/80-macbook12.conf"),
-                  Path("/etc/modprobe.d/80-macbook12-suspend.conf"), SLEEP_HOOKS / "93-lid-wake"]
+                  Path("/etc/modprobe.d/80-macbook12-suspend.conf")]
     else:
         wanted = [Path("/etc/default/grub.d/80-macbook12-suspend.cfg")]
+    if os_release().get("ID") != "debian":
+        wanted.append(SLEEP_HOOKS / "93-lid-wake")
     wanted.append(SLEEP_HOOKS / "90-brcmfmac")
     have = sum(p.exists() for p in wanted)
     if have == 0:
