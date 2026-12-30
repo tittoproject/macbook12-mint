@@ -1,165 +1,670 @@
-#!/usr/bin/env bash
+#!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-# macbook-setup-gui — simple windows (Zenity) around macbook-setup.sh
-#
-# Steps that change the system run in a terminal window, so sudo prompts,
-# progress and warnings stay visible. Status, the battery limit and the
-# trackpad curve have their own windows. On first start it adds itself to the
-# app menu as "MacBook Setup".
-set -uo pipefail
+''':'
+# Started with "bash macbook-setup-gui" (as older menu entries do): hand over to Python
+exec python3 "$0" "$@"
+'''
+"""macbook-setup-gui: one window (GTK 3) around macbook-setup.sh.
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SETUP="$HERE/macbook-setup.sh"
-SELF="$HERE/$(basename "${BASH_SOURCE[0]}")"
-TITLE="MacBook Setup"
-MENU_ENTRY="$HOME/.local/share/applications/macbook-setup.desktop"
-TRACKPAD=/usr/local/bin/macbook-trackpad
+Overview of what works, setup steps, battery limit, keyboard light and trackpad.
+Steps run in a terminal inside the window, so password prompts, progress and
+warnings stay visible; without the VTE library a separate terminal is used.
+On first start it adds itself to the app menu as "MacBook Setup".
+"""
+import glob
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
 
-command -v zenity >/dev/null || { echo "zenity is needed: sudo apt install zenity" >&2; exit 1; }
-[[ -f "$SETUP" ]] || { zenity --error --title="$TITLE" --text="macbook-setup.sh not found next to this program:\n$HERE"; exit 1; }
+HERE = Path(__file__).resolve().parent
+SELF = Path(__file__).resolve()
+SETUP = HERE / "macbook-setup.sh"
+TITLE = "MacBook Setup"
+PROJECT_URL = "https://github.com/tittoproject/macbook12-mint"
+KEYLIGHT = "/usr/local/bin/macbook-keylight"
+BAT = Path("/sys/class/power_supply/BAT0")
+LIMIT = BAT / "charge_control_end_threshold"
+SLEEP_HOOKS = Path("/usr/lib/systemd/system-sleep")
+
+try:
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk, Pango
+except (ImportError, ValueError):
+    msg = "The window needs GTK 3 for Python: sudo apt install python3-gi gir1.2-gtk-3.0"
+    if shutil.which("zenity"):
+        subprocess.run(["zenity", "--error", "--title", TITLE, "--text", msg])
+    sys.exit(msg)
+try:
+    gi.require_version("Vte", "2.91")
+    from gi.repository import Vte
+except (ImportError, ValueError):
+    Vte = None
+
+# (step, name, what it does)
+STEPS = (
+    ("Drivers and hardware", (
+        ("audio", "Speakers and headphones", "Patched sound driver"),
+        ("bluetooth", "Bluetooth", "Patched Bluetooth driver"),
+        ("camera", "FaceTime HD camera", "Camera driver, firmware and calibration"),
+        ("suspend", "Sleep", "Deep sleep, lid, SSD and Wi-Fi sleep fixes"),
+        ("battery", "Battery charge limit", "Adds the limit, 80% to start with"),
+        ("keylight", "Keyboard light fixes", "Off during sleep, F5/F6 at every login"),
+    )),
+    ("Utilities", (
+        ("trackpad", "Trackpad", "Trackpad settings window and Mac-like curve"),
+        ("keyidle", "Keyboard light timeout", "Light off when you stop typing, like a Mac"),
+        ("grubtheme", "Large boot menu and login text", "Linux Mint boot theme, larger login window"),
+    )),
+)
+OK, WARN, OFF = "ok", "warn", "off"
+ICONS = {OK: "object-select-symbolic", WARN: "dialog-warning-symbolic", OFF: "list-remove-symbolic"}
+
+
+# ---- reading the system (no root needed, nothing is changed) ----
+def read(path, default=""):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return default
+
+
+def output(*cmd):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def os_release():
+    pairs = (line.partition("=") for line in read("/etc/os-release").splitlines())
+    return {k: v.strip('"') for k, _, v in pairs}
+
+
+def is_mint27():
+    o = os_release()
+    return o.get("ID") == "linuxmint" and o.get("VERSION_ID") == "27"
+
+
+def patched_driver(module):
+    if "O" in read(f"/sys/module/{module}/taint"):
+        return OK, "Patched driver running"
+    if "/updates/" in output("modinfo", "-n", module):
+        return WARN, "Installed. Shut down fully, then power on"
+    name = module.replace("_", "[-_]")
+    if glob.glob(f"/lib/modules/*/updates/**/{name}.ko*", recursive=True):
+        return WARN, "Not built for this kernel. Rebuild the drivers"
+    return OFF, "Not installed"
+
+
+def camera_state():
+    names = [read(p) for p in glob.glob("/sys/class/video4linux/*/name")]
+    if any("facetime" in n.lower() for n in names):
+        return OK, "Camera found"
+    if output("modinfo", "-n", "facetimehd"):
+        return WARN, "Installed, but no camera found. Restart"
+    return OFF, "Not installed"
+
+
+def sleep_state():
+    if is_mint27():
+        wanted = [Path("/etc/systemd/sleep.conf.d/80-macbook12.conf"),
+                  Path("/etc/modprobe.d/80-macbook12-suspend.conf"), SLEEP_HOOKS / "93-lid-wake"]
+    else:
+        wanted = [Path("/etc/default/grub.d/80-macbook12-suspend.cfg")]
+    wanted.append(SLEEP_HOOKS / "90-brcmfmac")
+    have = sum(p.exists() for p in wanted)
+    if have == 0:
+        return OFF, "Not installed"
+    if have < len(wanted):
+        return WARN, "Partly installed. Run this step again"
+    mode = re.search(r"\[(.+?)\]", read("/sys/power/mem_sleep"))
+    return OK, "Deep sleep" if mode and mode[1] == "deep" else "Light sleep (s2idle)"
+
+
+def battery_state():
+    if not (BAT / "capacity").exists():
+        return WARN, "Battery not found"
+    level = f"{read(BAT / 'capacity')}% now"
+    if LIMIT.exists():
+        limit = read(LIMIT)
+        return OK, f"{level}, " + ("no limit" if limit == "100" else f"charging stops at {limit}%")
+    if output("dkms", "status", "applesmc-next"):
+        return WARN, f"{level}. Restart to use the limit"
+    return OFF, f"{level}, no charge limit installed"
+
+
+def keylight_state():
+    have = [(SLEEP_HOOKS / "92-kbd-backlight").exists(),
+            Path("/etc/udev/rules.d/80-macbook12-kbd-backlight.rules").exists()]
+    return (OK, "Installed") if all(have) else (WARN, "Partly installed. Run this step again") if any(have) \
+        else (OFF, "Not installed")
+
+
+def light_timeout():
+    m = re.search(r"^TIMEOUT=(\d+)", read("/etc/macbook-keylight.conf"), re.M)
+    return int(m[1]) if m else 30
+
+
+def light_installed():
+    return Path(KEYLIGHT).exists() and Path("/etc/systemd/system/macbook-keylight.service").exists()
+
+
+def keyidle_state():
+    if not light_installed():
+        return OFF, "Not installed"
+    if output("systemctl", "is-active", "macbook-keylight.service") != "active":
+        return WARN, "Installed, but not running"
+    t = light_timeout()
+    return OK, f"Off after {t} seconds" if t else "Never turned off"
+
+
+def trackpad_state():
+    if Path("/usr/local/bin/macbook-trackpad").exists():
+        if os.environ.get("XDG_SESSION_TYPE") == "x11":
+            off = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "macbook-trackpad/disabled"
+            return OK, "Installed, curve off" if off.exists() else "Mac-like curve on"
+        return OK, "Installed. The Mac-like curve needs X11"
+    if (Path.home() / ".local/bin/trackpad-curve").exists():
+        return OK, "Trackpad Curve app installed"
+    return OFF, "Not installed"
+
+
+def grubtheme_state():
+    theme = output("dpkg-query", "-W", "-f", "${Status}", "grub2-theme-mint-2k").endswith(" installed")
+    login = "enable-hidpi=on" in read("/etc/lightdm/slick-greeter.conf")
+    if theme:
+        return OK, "Boot theme installed"
+    return (OK, "Large login window") if login else (OFF, "Not installed")
+
+
+def all_states():
+    audio = "snd_hda_codec_cs420x" if is_mint27() else "snd_hda_codec_cirrus"
+    return {
+        "audio": patched_driver(audio), "bluetooth": patched_driver("hci_uart"),
+        "camera": camera_state(), "suspend": sleep_state(), "battery": battery_state(),
+        "keylight": keylight_state(), "trackpad": trackpad_state(),
+        "keyidle": keyidle_state(), "grubtheme": grubtheme_state(),
+    }
+
 
 # ---- app menu entry (kept pointing to wherever this folder is) ----
-install_menu_entry() {
-    local want
-    want="[Desktop Entry]
+def install_menu_entry():
+    entry = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "applications/macbook-setup.desktop"
+    want = f"""[Desktop Entry]
 Type=Application
-Name=MacBook Setup
+Name={TITLE}
 Comment=Hardware setup for the 12-inch MacBook (2017) on Linux
-Exec=bash \"$SELF\"
+Exec=python3 "{SELF}"
 Icon=preferences-system
 Terminal=false
-Categories=System;Settings;"
-    if [[ ! -f "$MENU_ENTRY" ]] || [[ "$(cat "$MENU_ENTRY")" != "$want" ]]; then
-        mkdir -p "$(dirname "$MENU_ENTRY")"
-        printf '%s\n' "$want" > "$MENU_ENTRY"
-    fi
-}
+Categories=System;Settings;
+"""
+    try:
+        if read(entry) != want.strip():
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            entry.write_text(want)
+    except OSError as e:
+        print(f"macbook-setup-gui: app menu entry not written: {e}", file=sys.stderr)
 
-# ---- run a command line in a terminal window that stays open at the end ----
-run_in_terminal() {
-    local cmd="$1" wrapped
-    wrapped="cd $(printf '%q' "$HERE") && $cmd; echo; read -rp 'Done. Press Enter to close this window. '"
-    if command -v gnome-terminal >/dev/null; then
-        gnome-terminal --wait --title="$TITLE" -- bash -c "$wrapped"
-    elif command -v kgx >/dev/null; then
-        kgx --title="$TITLE" -- bash -c "$wrapped"
-    elif command -v x-terminal-emulator >/dev/null; then
-        x-terminal-emulator -e bash -c "$wrapped"
-    elif command -v xterm >/dev/null; then
-        xterm -T "$TITLE" -e bash -c "$wrapped"
-    else
-        zenity --error --title="$TITLE" --text="No terminal program found to run:\n$cmd"
-    fi
-}
 
-# ---- 1. setup steps ----
-choose_steps() {
-    local picked
-    picked=$(zenity --list --checklist --title="$TITLE - setup steps" --width=760 --height=680 \
-        --text="Pick the steps to run. They run in a terminal window and ask for your password.\nEach step skips what is already done, so re-running is safe." \
-        --column="Run" --column="Step" --column="Group" --column="What it does" --hide-column=2 --print-column=2 --separator=" " \
-        FALSE all       "Everything"          "All drivers, hardware fixes and utilities below" \
-        FALSE suspend   "Drivers & hardware"  "Deep sleep, lid close, SSD and boot settings, Wi-Fi sleep fix" \
-        FALSE keylight  "Drivers & hardware"  "Keyboard backlight off during sleep, F5/F6 keys at every login" \
-        FALSE battery   "Drivers & hardware"  "Battery charge limit, 80% (other values: main window)" \
-        FALSE audio     "Drivers & hardware"  "Speakers and headphones (patched driver)" \
-        FALSE bluetooth "Drivers & hardware"  "Bluetooth (patched driver)" \
-        FALSE camera    "Drivers & hardware"  "FaceTime HD camera" \
-        FALSE trackpad  "Utilities"           "Mac-like trackpad curve" \
-        FALSE keyidle   "Utilities"           "Keyboard light off after inactivity, like a Mac" \
-        FALSE grubtheme "Utilities"           "Linux Mint boot menu theme, large text; larger login window" \
-        FALSE rebuild   "Maintenance"         "After a kernel update: rebuild speakers and Bluetooth") || return
-    [[ -n "$picked" ]] || return
-    local cmd
-    if [[ " $picked " == *" all "* ]]; then
-        cmd="bash ./macbook-setup.sh"
-    else
-        # shellcheck disable=SC2086  # $picked is a list of step names
-        cmd="bash ./macbook-setup.sh $picked"
-    fi
-    run_in_terminal "$cmd"
-    zenity --info --title="$TITLE" --width=420 \
-        --text="If speakers, Bluetooth or the boot settings were changed: save your work, then <b>shut down fully</b> (not restart) and power on."
-}
+# ---- small widget helpers ----
+def label(text="", markup=False, dim=False, wrap=False):
+    w = Gtk.Label(xalign=0)
+    if markup:
+        w.set_markup(text)
+    else:
+        w.set_text(text)
+    if dim:
+        w.get_style_context().add_class("dim-label")
+    if wrap:
+        w.set_line_wrap(True)
+        w.set_max_width_chars(70)
+    return w
 
-# ---- 2. status ----
-show_status() {
-    bash "$SETUP" status 2>&1 | sed 's/\x1b\[[0-9;]*m//g' \
-        | zenity --text-info --title="$TITLE - status" --width=760 --height=620 --font="Monospace 10"
-}
 
-# ---- 3. battery limit ----
-battery_limit() {
-    local now limit
-    now=$(cat /sys/class/power_supply/BAT0/charge_control_end_threshold 2>/dev/null || echo 80)
-    limit=$(zenity --scale --title="$TITLE - battery limit" --width=420 \
-        --text="Stop charging at this level (now: ${now}%).\n80% is gentle on the battery; 100% for a full charge before a trip." \
-        --min-value=50 --max-value=100 --step=5 --value="$now") || return
-    [[ "$limit" == "$now" ]] && return
-    run_in_terminal "bash ./macbook-setup.sh battery $limit"
-}
+def heading(text):
+    return label(f"<b>{GLib.markup_escape_text(text)}</b>", markup=True)
 
-# ---- 4. trackpad curve ----
-trackpad_curve() {
-    if [[ "${XDG_SESSION_TYPE:-}" != x11 ]]; then
-        if [[ -x "$HOME/.local/bin/trackpad-curve" ]]; then
-            "$HOME/.local/bin/trackpad-curve" &
-        else
-            zenity --info --title="$TITLE" --text="On GNOME (Wayland) the trackpad curve uses the Trackpad Curve app.\nInstall it with the 'Mac-like trackpad curve' setup step."
-        fi
-        return
-    fi
-    if [[ ! -x "$TRACKPAD" ]] || ! cmp -s "$HERE/macbook-trackpad" "$TRACKPAD"; then
-        zenity --question --title="$TITLE" --width=420 \
-            --text="The trackpad curve is not installed, or a newer version is here. Install it now?\n(It keeps the curve applied after login and sleep.)" \
-            && run_in_terminal "bash ./macbook-setup.sh trackpad"
-    fi
-    # Open the window from the copy next to this program, so it is always the latest
-    local err
-    if ! err=$(python3 "$HERE/macbook-trackpad" gui 2>&1); then
-        zenity --error --title="$TITLE" --width=460 --text="The trackpad curve window could not open:\n\n${err:0:600}"
-    fi
-}
 
-# ---- 5. keyboard light timeout ----
-keylight_timeout() {
-    local tool=/usr/local/bin/macbook-keylight now new
-    if ! systemctl is-enabled --quiet macbook-keylight.service 2>/dev/null; then
-        zenity --question --title="$TITLE" --width=420 \
-            --text="The keyboard light timeout is not installed yet. Install it now?" || return
-        run_in_terminal "bash ./macbook-setup.sh keyidle"
-        systemctl is-enabled --quiet macbook-keylight.service 2>/dev/null || return
-    fi
-    now=$("$tool" status 2>/dev/null | awk '/^Timeout/{print $2}')
-    new=$(zenity --scale --title="$TITLE - keyboard light" --width=460 \
-        --text="Turn the keyboard light off after this many seconds without typing or using the trackpad.\nIt comes back at the first keypress or touch. 0 = never turn it off." \
-        --min-value=0 --max-value=300 --step=5 --value="${now:-30}") || return
-    [[ "$new" == "$now" ]] && return
-    if pkexec "$tool" timeout "$new" >/dev/null 2>&1; then
-        zenity --info --title="$TITLE" --width=360 --text="Keyboard light: off after $new seconds$([[ "$new" == 0 ]] && echo ' (never)')."
-    else
-        zenity --error --title="$TITLE" --text="Could not change the setting (password dialog cancelled?)."
-    fi
-}
+def page():
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, border_width=18)
+    scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+    scroll.add(box)
+    return scroll, box
 
-# ---- main window ----
-install_menu_entry
-while true; do
-    choice=$(zenity --list --title="$TITLE" --width=560 --height=380 \
-        --text="12-inch MacBook (2017) on Linux" \
-        --column="Id" --column="Action" --hide-column=1 --print-column=1 \
-        steps    "Run setup steps…" \
-        status   "Show status" \
-        battery  "Battery charge limit…" \
-        trackpad "Trackpad curve…" \
-        keylight "Keyboard light timeout…" \
-        quit     "Quit") || exit 0
-    case "$choice" in
-        steps)    choose_steps ;;
-        status)   show_status ;;
-        battery)  battery_limit ;;
-        trackpad) trackpad_curve ;;
-        keylight) keylight_timeout ;;
-        quit|"")  exit 0 ;;
-    esac
-done
+
+class Window(Gtk.Window):
+    def __init__(self):
+        super().__init__(title=TITLE)
+        self.set_default_size(720, 560)
+        self.set_icon_name("preferences-system")
+        self.states, self.running, self.stale = {}, False, False
+        self.icons, self.texts, self.checks = {}, {}, {}
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(outer)
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        switcher = Gtk.StackSwitcher(stack=self.stack, halign=Gtk.Align.CENTER, margin=12)
+        outer.pack_start(switcher, False, False, 0)
+        outer.pack_start(Gtk.Separator(), False, False, 0)
+        outer.pack_start(self.stack, True, True, 0)
+        for name, title, build in (("overview", "Overview", self.build_overview),
+                                   ("steps", "Setup steps", self.build_steps),
+                                   ("settings", "Settings", self.build_settings),
+                                   ("details", "Details", self.build_details)):
+            self.stack.add_titled(build(), name, title)
+        self.run_page = self.build_run_page()
+        self.stack.add_titled(self.run_page, "run", "Progress")
+        self.stack.connect("notify::visible-child-name", self.on_page)
+        self.connect("delete-event", self.on_close)
+        self.connect("destroy", Gtk.main_quit)
+        self.show_all()
+        self.banner.hide()
+        self.update_bar.hide()
+        self.run_page.hide()
+        self.refresh()
+        self.check_update()
+        GLib.timeout_add_seconds(15, self.on_timer)
+
+    # -- pages --
+    def build_overview(self):
+        scroll, box = page()
+        o = os_release()
+        box.pack_start(label("<big><b>12-inch MacBook (2017)</b></big>", markup=True), False, False, 0)
+        box.pack_start(label(f"{o.get('PRETTY_NAME', 'Linux')}, kernel {os.uname().release}", dim=True), False, False, 0)
+        self.banner = Gtk.InfoBar(message_type=Gtk.MessageType.WARNING)
+        self.banner_text = label(wrap=True)
+        self.banner.get_content_area().add(self.banner_text)
+        self.banner_button = self.banner.add_button("Rebuild drivers", 1)
+        self.banner.connect("response", lambda *_: self.run_steps(["rebuild"]))
+        self.banner_text.show()
+        box.pack_start(self.banner, False, False, 0)
+        self.update_bar = Gtk.InfoBar(message_type=Gtk.MessageType.INFO)
+        self.update_text = label(wrap=True)
+        self.update_text.set_selectable(True)
+        self.update_text.set_can_focus(False)
+        self.update_bar.get_content_area().add(self.update_text)
+        self.update_bar.add_button("What changed", 1)
+        self.update_bar.connect("response", lambda *_: self.open_url(PROJECT_URL + "/commits/main"))
+        self.update_text.show()
+        box.pack_start(self.update_bar, False, False, 0)
+        grid = Gtk.Grid(column_spacing=12, row_spacing=12, margin_top=6)
+        row = 0
+        for _group, steps in STEPS:
+            for step, name, _what in steps:
+                icon = Gtk.Image.new_from_icon_name("content-loading-symbolic", Gtk.IconSize.BUTTON)
+                text = label("Checking…", dim=True)
+                text.set_ellipsize(Pango.EllipsizeMode.END)
+                text.set_hexpand(True)
+                grid.attach(icon, 0, row, 1, 1)
+                grid.attach(label(name), 1, row, 1, 1)
+                grid.attach(text, 2, row, 1, 1)
+                self.icons[step], self.texts[step] = icon, text
+                row += 1
+        box.pack_start(grid, False, False, 0)
+        row = Gtk.Box(spacing=12, margin_top=10)
+        self.version_text = label(dim=True)
+        self.version_text.set_ellipsize(Pango.EllipsizeMode.END)
+        self.update_button = Gtk.Button(label="Check for updates")
+        self.update_button.connect("clicked", lambda *_: self.check_update())
+        row.pack_start(self.version_text, True, True, 0)
+        row.pack_end(self.update_button, False, False, 0)
+        box.pack_start(row, False, False, 0)
+        return scroll
+
+    def build_steps(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        scroll, box = page()
+        box.pack_start(label("Pick the steps to run. Steps that are already done are skipped, "
+                             "so running one again is safe.", wrap=True), False, False, 0)
+        for group, steps in STEPS:
+            title = heading(group)
+            title.set_margin_top(6)
+            box.pack_start(title, False, False, 0)
+            for step, name, what in steps:
+                check = Gtk.CheckButton()
+                words = label(f"{name}\n<span alpha='60%'>{what}</span>", markup=True)
+                words.set_margin_start(6)
+                check.add(words)
+                check.connect("toggled", lambda *_: self.update_buttons())
+                box.pack_start(check, False, False, 0)
+                self.checks[step] = check
+        outer.pack_start(scroll, True, True, 0)
+        outer.pack_start(Gtk.Separator(), False, False, 0)
+        bar = Gtk.Box(spacing=8, border_width=12)
+        self.missing_button = Gtk.Button(label="Select what's missing")
+        self.missing_button.connect("clicked", self.on_missing)
+        self.rebuild_button = Gtk.Button(label="Rebuild drivers")
+        self.rebuild_button.set_tooltip_text("After a kernel update: builds the sound and Bluetooth drivers again")
+        self.rebuild_button.connect("clicked", lambda *_: self.run_steps(["rebuild"]))
+        self.run_button = Gtk.Button(label="Run selected steps")
+        self.run_button.get_style_context().add_class("suggested-action")
+        self.run_button.connect("clicked", lambda *_: self.run_steps(
+            [s for _g, steps in STEPS for s, _n, _w in steps if self.checks[s].get_active()]))
+        bar.pack_start(self.missing_button, False, False, 0)
+        bar.pack_start(self.rebuild_button, False, False, 0)
+        bar.pack_end(self.run_button, False, False, 0)
+        outer.pack_start(bar, False, False, 0)
+        return outer
+
+    def slider(self, box, lo, hi, step, marks, fmt):
+        row = Gtk.Box(spacing=12)
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, step)
+        scale.set_draw_value(False)
+        shown = Gtk.Label(label=fmt(lo), xalign=1, width_chars=6)
+        scale.connect("value-changed", lambda s: shown.set_text(fmt(int(s.get_value()))))
+        # Snap to whole steps while dragging, not only with the arrow keys
+        scale.connect("change-value", lambda s, _t, v: s.set_value(max(lo, min(hi, round(v / step) * step))) or True)
+        for value, text in marks:
+            scale.add_mark(value, Gtk.PositionType.BOTTOM, text)
+        button = Gtk.Button(label="Apply", valign=Gtk.Align.CENTER)
+        row.pack_start(scale, True, True, 0)
+        row.pack_start(shown, False, False, 0)
+        row.pack_start(button, False, False, 0)
+        box.pack_start(row, False, False, 0)
+        return scale, button
+
+    def build_settings(self):
+        scroll, box = page()
+        box.pack_start(heading("Battery charge limit"), False, False, 0)
+        self.battery_note = label(dim=True, wrap=True)
+        box.pack_start(self.battery_note, False, False, 0)
+        self.battery_scale, self.battery_button = self.slider(
+            box, 50, 100, 5, ((50, "50%"), (80, "80%"), (100, "100%")), lambda v: f"{v}%")
+        self.battery_scale.connect("value-changed", lambda *_: self.update_buttons())
+        self.battery_button.connect("clicked", lambda *_: self.run_steps(
+            ["battery", str(int(self.battery_scale.get_value()))]))
+
+        title = heading("Keyboard light")
+        title.set_margin_top(16)
+        box.pack_start(title, False, False, 0)
+        self.light_note = label(dim=True, wrap=True)
+        box.pack_start(self.light_note, False, False, 0)
+        self.light_scale, self.light_button = self.slider(
+            box, 0, 300, 5, ((0, "never off"), (60, "1 min"), (180, "3 min"), (300, "5 min")),
+            lambda v: f"{v} s" if v else "never")
+        self.light_scale.connect("value-changed", lambda *_: self.update_buttons())
+        self.light_button.connect("clicked", self.on_light)
+
+        title = heading("Trackpad")
+        title.set_margin_top(16)
+        box.pack_start(title, False, False, 0)
+        box.pack_start(label("Pointer speed, scrolling, tapping and the Mac-like curve.", dim=True), False, False, 0)
+        button = Gtk.Button(label="Trackpad settings…", halign=Gtk.Align.START)
+        button.connect("clicked", self.on_trackpad)
+        box.pack_start(button, False, False, 0)
+        return scroll
+
+    def build_details(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True, left_margin=12, top_margin=12,
+                            right_margin=12, bottom_margin=12)
+        self.details = view.get_buffer()
+        scroll = Gtk.ScrolledWindow()
+        scroll.add(view)
+        outer.pack_start(scroll, True, True, 0)
+        bar = Gtk.Box(spacing=8, border_width=12)
+        again = Gtk.Button(label="Check again")
+        again.connect("clicked", lambda *_: self.load_details())
+        copy = Gtk.Button(label="Copy")
+        copy.connect("clicked", lambda *_: Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(
+            self.details.get_text(*self.details.get_bounds(), False), -1))
+        bar.pack_start(again, False, False, 0)
+        bar.pack_start(copy, False, False, 0)
+        outer.pack_start(bar, False, False, 0)
+        return outer
+
+    def build_run_page(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.run_text = label(wrap=True)
+        self.run_text.set_property("margin", 12)
+        outer.pack_start(self.run_text, False, False, 0)
+        if Vte:
+            self.term = Vte.Terminal(scrollback_lines=20000)
+            self.term.set_color_background(Gdk.RGBA(0.13, 0.13, 0.13, 1))
+            self.term.set_color_foreground(Gdk.RGBA(0.92, 0.92, 0.92, 1))
+            self.term.connect("child-exited", self.on_child_exited)
+            scroll = Gtk.ScrolledWindow()
+            scroll.add(self.term)
+            outer.pack_start(scroll, True, True, 0)
+        return outer
+
+    # -- state --
+    def refresh(self):
+        """Read the state in the background, so the window never waits for it."""
+        def work():
+            states = all_states()
+            GLib.idle_add(self.show_states, states)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_timer(self):
+        if self.is_active() and not self.running:
+            self.refresh()
+        return True
+
+    def show_states(self, states):
+        first = not self.states
+        self.states = states
+        for step, (state, text) in states.items():
+            self.icons[step].set_from_icon_name(ICONS[state], Gtk.IconSize.BUTTON)
+            style = self.icons[step].get_style_context()
+            for name, wanted in (("success", OK), ("warning", WARN), ("dim-label", OFF)):
+                (style.add_class if state == wanted else style.remove_class)(name)
+            self.texts[step].set_text(text)
+            self.texts[step].set_tooltip_text(text)
+        rebuild = [n for s, n in (("audio", "Speakers"), ("bluetooth", "Bluetooth"))
+                   if states[s] == (WARN, "Not built for this kernel. Rebuild the drivers")]
+        self.banner_text.set_text(f"{' and '.join(rebuild)} stopped working after a kernel update. "
+                                  "Rebuild the drivers, then shut down fully and power on.")
+        self.banner.set_visible(bool(rebuild))
+        limit = read(LIMIT)
+        self.battery_note.set_text(
+            "Charging stops at this level. 80% is gentle on the battery; choose 100% before a trip." if limit else
+            "Not available yet. Run the battery step under Setup steps, then restart.")
+        self.light_note.set_text(
+            "Turns off after this time without typing or using the trackpad, and comes back when you do."
+            if light_installed() else "Not installed yet. Run the keyboard light timeout step under Setup steps.")
+        if first or self.stale:
+            self.stale = False
+            self.battery_scale.set_value(int(limit or 80))
+            self.light_scale.set_value(light_timeout())
+        self.update_buttons()
+        return False
+
+    def update_buttons(self):
+        if not hasattr(self, "light_button"):
+            return
+        idle = bool(self.states) and not self.running
+        self.run_button.set_sensitive(idle and any(c.get_active() for c in self.checks.values()))
+        self.rebuild_button.set_sensitive(idle)
+        self.missing_button.set_sensitive(idle and any(s != OK for s, _t in self.states.values()))
+        self.banner_button.set_sensitive(idle)
+        limit = read(LIMIT)
+        self.battery_scale.set_sensitive(bool(limit))
+        self.battery_button.set_sensitive(idle and bool(limit) and int(self.battery_scale.get_value()) != int(limit))
+        light = light_installed()
+        self.light_scale.set_sensitive(light)
+        self.light_button.set_sensitive(light and int(self.light_scale.get_value()) != light_timeout())
+
+    def on_page(self, *_):
+        if self.stack.get_visible_child_name() == "details":
+            self.load_details()
+
+    def load_details(self):
+        self.details.set_text("Checking…")
+
+        def work():
+            r = subprocess.run(["bash", str(SETUP), "status"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            text = re.sub(r"\x1b\[[0-9;]*m", "", r.stdout + r.stderr).strip()
+            GLib.idle_add(self.details.set_text, text)
+        threading.Thread(target=work, daemon=True).start()
+
+    # -- updates --
+    def check_update(self):
+        """Ask the script whether GitHub has a newer version. Only informs; nothing is replaced."""
+        self.update_button.set_sensitive(False)
+        self.version_text.set_text("Checking for updates…")
+
+        def work():
+            r = subprocess.run(["bash", str(SETUP), "check-update"], capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL)
+            mine = output("bash", str(SETUP), "version")
+            GLib.idle_add(self.show_update, r.returncode, mine, r.stdout)
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_update(self, code, mine, text):
+        self.update_button.set_sensitive(True)
+        found = re.search(r"Version ([0-9.]+) is available", text)
+        if code == 10 and found:
+            self.version_text.set_text(f"Version {mine}")
+            how = (f"To update, close this window and run:\ngit -C {shlex.quote(str(HERE))} pull"
+                   if (HERE / ".git").exists() else
+                   f"To update, download it from {PROJECT_URL} and replace this folder.")
+            self.update_text.set_text(f"Version {found[1]} of MacBook Setup is available. {how}")
+        else:
+            self.version_text.set_text(f"Version {mine}, " + ("up to date" if code == 0 else "could not check for updates"))
+        self.update_bar.set_visible(code == 10 and bool(found))
+        return False
+
+    def open_url(self, url):
+        try:
+            Gtk.show_uri_on_window(self, url, Gdk.CURRENT_TIME)
+        except GLib.Error as e:
+            self.message(Gtk.MessageType.ERROR, "The web page could not be opened.", f"{url}\n{e.message}")
+
+    # -- actions --
+    def on_missing(self, _b):
+        for step, check in self.checks.items():
+            check.set_active(self.states[step][0] != OK)
+
+    def message(self, kind, text, detail=""):
+        d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=kind, buttons=Gtk.ButtonsType.OK, text=text)
+        if detail:
+            d.format_secondary_text(detail)
+        d.run()
+        d.destroy()
+
+    def on_light(self, _b):
+        seconds = str(int(self.light_scale.get_value()))
+        self.light_button.set_sensitive(False)
+
+        def work():
+            r = subprocess.run(["pkexec", KEYLIGHT, "timeout", seconds], capture_output=True, text=True)
+            GLib.idle_add(done, r.returncode, r.stderr.strip())
+
+        def done(code, err):
+            # 126: the password dialog was closed; that is a choice, not an error
+            if code not in (0, 126):
+                self.message(Gtk.MessageType.ERROR, "The keyboard light setting was not changed.", err)
+            self.refresh()
+            self.update_buttons()
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_trackpad(self, _b):
+        app = Path.home() / ".local/bin/trackpad-curve"
+        gnome = "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "") and os.environ.get("XDG_SESSION_TYPE") == "wayland"
+        cmd = [str(app)] if gnome and app.exists() else [sys.executable, str(HERE / "macbook-trackpad"), "gui"]
+
+        def work():
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode:
+                GLib.idle_add(self.message, Gtk.MessageType.ERROR, "The trackpad window could not open.",
+                              r.stderr.strip()[-600:])
+            GLib.idle_add(self.refresh)
+        threading.Thread(target=work, daemon=True).start()
+
+    # -- running steps --
+    def run_steps(self, steps):
+        if self.running or not steps:
+            return
+        self.running, self.steps = True, steps
+        self.update_buttons()
+        self.run_page.show()
+        self.stack.set_visible_child_name("run")
+        cmd = ["bash", str(SETUP), *steps]
+        if Vte:
+            self.run_text.set_markup("<b>Running.</b> Type your password below when asked; it stays invisible.")
+            self.term.reset(True, True)
+            self.term.grab_focus()
+            self.term.spawn_async(Vte.PtyFlags.DEFAULT, str(HERE), cmd, None, GLib.SpawnFlags.SEARCH_PATH,
+                                  None, None, -1, None, self.on_spawned)
+        else:
+            self.run_external(cmd)
+
+    def on_spawned(self, _term, pid, error, *_):
+        if error or pid == -1:
+            self.finished(1)
+
+    def on_child_exited(self, _term, status):
+        self.finished(os.waitstatus_to_exitcode(status))
+
+    def run_external(self, cmd):
+        """Separate terminal window; it writes the result to a file, as not every terminal can wait."""
+        for term, args in (("gnome-terminal", ["--"]), ("kgx", ["--"]), ("x-terminal-emulator", ["-e"]), ("xterm", ["-e"])):
+            if shutil.which(term):
+                break
+        else:
+            self.finished(1)
+            self.message(Gtk.MessageType.ERROR, "No terminal program found.", shlex.join(cmd))
+            return
+        tmp = Path(tempfile.mkdtemp(prefix="macbook-setup-"))
+        result = tmp / "result"
+        line = (f"{shlex.join(cmd)}; echo $? > {shlex.quote(str(result))}; echo; "
+                "read -rp 'Done. Press Enter to close this window. '")
+        self.run_text.set_markup("<b>Running in a terminal window.</b> Type your password there when asked.")
+        subprocess.Popen([term, *args, "bash", "-c", line], start_new_session=True)
+
+        def poll():
+            code = read(result)
+            if not code:
+                return True
+            shutil.rmtree(tmp, ignore_errors=True)
+            self.finished(int(code))
+            return False
+        GLib.timeout_add(500, poll)
+
+    def finished(self, code):
+        self.running, self.stale = False, True
+        if code:
+            self.run_text.set_markup("<b>Stopped before the end.</b> The last lines below say why. "
+                                     "You can run the step again.")
+        elif {"audio", "bluetooth", "rebuild"} & set(self.steps):
+            self.run_text.set_markup("<b>Done.</b> Save your work, <b>shut down fully</b> (not restart), then power on.")
+        elif {"suspend", "camera"} & set(self.steps) or ("battery" in self.steps and not LIMIT.exists()):
+            self.run_text.set_markup("<b>Done.</b> Restart the MacBook to finish.")
+        else:
+            self.run_text.set_markup("<b>Done.</b>")
+        for check in self.checks.values():
+            check.set_active(False)
+        self.refresh()
+
+    def on_close(self, *_):
+        if not self.running:
+            return False
+        d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.WARNING,
+                              text="A setup step is still running.")
+        d.format_secondary_text("Closing now can leave a driver half installed.")
+        d.add_buttons("Close anyway", Gtk.ResponseType.CLOSE, "Keep it open", Gtk.ResponseType.CANCEL)
+        d.set_default_response(Gtk.ResponseType.CANCEL)
+        answer = d.run()
+        d.destroy()
+        return answer != Gtk.ResponseType.CLOSE
+
+
+if __name__ == "__main__":
+    if not SETUP.exists():
+        sys.exit(f"macbook-setup.sh not found next to this program: {HERE}")
+    if not Gtk.init_check(None)[0]:
+        sys.exit("No desktop session found to open the window in.")
+    install_menu_entry()
+    Window()
+    Gtk.main()

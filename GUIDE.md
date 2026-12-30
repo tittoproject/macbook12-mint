@@ -41,6 +41,34 @@ A 2017 12-inch MacBook (MacBook10,1) running LMDE 7 "Gigi" (Debian 13 base) with
 | Utilities | Keyboard light timeout | Works (2 Dec 2026) | `macbook-keylight` service: fades the light out after inactivity, back at the first key | `keyidle` |
 | Utilities | Boot menu theme and login window | Works (2–3 Dec 2026) | Linux Mint GRUB theme, large-text version; HiDPI login window | `grubtheme` |
 
+## Linux Mint 27
+
+Added 30 Dec 2026. Mint 27 "Adrien" is based on Ubuntu 26.04 and runs Ubuntu's 7.0 kernel. On this Mac the stock kernel has the same two problems as Debian's: silent speakers, and Bluetooth stopping with `command 0xfc18 tx timeout` / `Reset failed (-110)`.
+
+**Status (30 Dec 2026, 7.0.0-56-generic):** sound, Bluetooth, the camera and deep sleep on lid close work (8 minutes asleep, clean wake). Sleep started with the lid open also holds with the script's lid sensor fix, see Known issues (one short check: 21 seconds, until woken with the power button; without the fix it was about 3). The charge limit can be set and reads back as 80%. Still to be checked: that charging stops at 80%, the battery drain in deep sleep, and the Mac-like trackpad curve in Mint 27's X11 session. The measurements elsewhere in this guide are from LMDE and Debian.
+
+| Part | LMDE 7 / Debian 13 | Mint 27 |
+| --- | --- | --- |
+| Speaker driver | `snd_hda_codec_cirrus`, built by fanks/macbook12-linux | `snd_hda_codec_cs420x` (the Cirrus driver was split up in kernel 6.17), sources from leifliddy/macbook12-audio-driver, pinned |
+| Speaker output | Stereo | 4 channels, with WirePlumber mixing stereo onto all speakers; fixed at 44.1 kHz because the amplifier distorts at 48 kHz |
+| Driver builder | fanks' scripts with two local patches | `macbook-kernel-mint.py`: fanks' install and rollback code (pinned by checksum) with Mint's kernel source and GCC 15 |
+| Sleep and graphics settings | Boot parameters through GRUB | `/etc/systemd/sleep.conf.d/80-macbook12.conf` and `/etc/modprobe.d/80-macbook12-suspend.conf` |
+| Trackpad curve | X11, or GNOME on Wayland | X11 only: pick the session *Cinnamon*, not *Cinnamon (Wayland)*. On Wayland the window sets pointer speed, scrolling and tapping |
+| Battery charge limit | applesmc-next 0.1.6 | A pinned newer version (upstream pull request 23), see below |
+| Camera driver | DKMS | The same version, also through DKMS |
+
+**Exact kernel source.** Ubuntu changes private audio structures without changing the version number. A driver built from a nearly matching source loads, then crashes the kernel, and upstream saw exactly that on a MacBook10,1. The builder downloads the `linux-source-7.0.0` package (about 194 MB) in the same version as the installed kernel headers, and stops if it is not available. For the same reason the speaker driver is not built through DKMS: run `rebuild` after a kernel update.
+
+**Battery driver crash with applesmc-next 0.1.6.** That version replaces the kernel's battery driver (`sbs`) with its own older copy. Kernel 7.0 changed how that driver finds its hardware, so the copy crashes at startup (`acpi_smbus_unregister_callback`, NULL pointer) and the battery disappears from the desktop. It compiles without errors, so only a restart shows it (seen here on 30 Dec 2026; upstream issues 14 and 21). On Mint 27 the `battery` step removes 0.1.6 and installs a version that keeps the kernel's own battery driver. Restart afterwards, then run `./macbook-setup.sh battery 80` to set the limit.
+
+**Remove a driver**, for example when sound misbehaves (use `bluetooth` instead of `audio` for Bluetooth), then shut down and power on:
+
+```
+sudo python3 macbook-kernel-mint.py /usr/local/src/macbook/macbook12-linux/scripts/lib/kernel.py audio rollback --update-initramfs
+```
+
+**Next to another Linux.** When Mint 27 shares the Mac with another system such as LMDE, the boot menu usually belongs to that system and Mint has no `/boot/grub/grub.cfg`. Settings in Mint's `/etc/default/grub.d` then do nothing, which is why the script uses the two files above. Do not run `update-grub` on Mint in that case: the other system would copy Mint's menu entries for one specific kernel, and they stop working once that kernel is removed.
+
 ## Removing macOS completely
 
 Linux replaces macOS entirely; macOS can come back at any time through Internet Recovery (Option + Cmd + R at power-on).
@@ -192,7 +220,9 @@ The trackpad gets a Mac-like acceleration curve: precise for slow movements, mor
 
 `macbook-trackpad` keeps the curve applied: an autostart entry runs `macbook-trackpad watch` at every login, which checks every 5 seconds and reapplies the curve after sleep, when the trackpad reconnects, or when Cinnamon resets the profile. Cinnamon's own speed slider has no effect while the curve is on.
 
-**Trackpad curve window** (app menu → *Trackpad curve*, or `macbook-trackpad gui`): a checkbox turns the curve on or off, and three sliders adjust it, each with a mark at its starting value. Changes apply as soon as you let go of a slider, and the window shows which acceleration is active. *Starting curve* puts all three back.
+**Trackpad window** (app menu → *MacBook Trackpad*, or `macbook-trackpad gui`). *Pointer* has a switch for the curve, a drawing of it (dashed: the starting values) and three sliders, each with a mark at its starting value. Changes apply as soon as you let go of a slider, and the window shows which acceleration is active. *Starting values* puts all three back. *Scrolling and tapping* sets Cinnamon's own options: natural scrolling, tap to click, tap and drag, and ignoring the trackpad while typing.
+
+**Cinnamon on Wayland (Mint 27):** the session accepts no custom curve, so *Pointer* shows Cinnamon's own speed slider instead. The `trackpad` step still installs everything; the curve starts by itself when you log in to the X11 session *Cinnamon*. The commands below, except `gui` and `status`, need X11.
 
 | Command | Effect |
 | --- | --- |
@@ -214,7 +244,7 @@ The `macbook-keylight` tool does it, as a small system service (`macbook-keyligh
 - If the light was switched off by hand, it stays off.
 - It works the same on Cinnamon and GNOME, needs no extra packages, and sits idle between keypresses.
 
-Change the timeout in the GUI (*Keyboard light timeout*, 0–300 seconds, 0 = never turn off) or with `sudo macbook-keylight timeout 60`; the service picks it up within a second. The setting is in `/etc/macbook-keylight.conf`; `macbook-keylight status` shows it. To remove it: `sudo systemctl disable --now macbook-keylight.service`, then delete `/etc/systemd/system/macbook-keylight.service`, `/etc/macbook-keylight.conf` and `/usr/local/bin/macbook-keylight`.
+Change the timeout in the GUI (*Settings* page, 0–300 seconds, 0 = never turn off) or with `sudo macbook-keylight timeout 60`; the service picks it up within a second. The setting is in `/etc/macbook-keylight.conf`; `macbook-keylight status` shows it. To remove it: `sudo systemctl disable --now macbook-keylight.service`, then delete `/etc/systemd/system/macbook-keylight.service`, `/etc/macbook-keylight.conf` and `/usr/local/bin/macbook-keylight`.
 
 ### Boot menu theme and login window
 
@@ -243,9 +273,9 @@ All maintenance goes through the same script (`rebuild`, `status`).
 
 ## Setup script and GUI
 
-One script, `macbook-setup.sh`, repeats every step in this guide on a fresh install. It detects whether it runs on LMDE 7 or Debian 13 and adapts; each step is skipped when already done, so it is safe to re-run. Run it as the normal user (it asks for the sudo password). It is meant for a clean install: everything it downloads or builds goes to `/usr/local/src/macbook` on that system, and nothing is shared between installs. It stops with a clear error on any other model, on anything other than LMDE 7 or Debian 13, or on a kernel other than Debian's 6.12.
+One script, `macbook-setup.sh`, repeats every step in this guide on a fresh install. It detects whether it runs on Linux Mint 27, LMDE 7 or Debian 13 and adapts; each step is skipped when already done, so it is safe to re-run. Run it as the normal user (it asks for the sudo password). It is meant for a clean install: everything it downloads or builds goes to `/usr/local/src/macbook` on that system, and nothing is shared between installs. It stops with a clear error on any other model, on any other system, or on a kernel other than Ubuntu's 7.0 (Mint 27) or Debian's 6.12 (LMDE, Debian).
 
-Four files belong together in one folder: `macbook-setup.sh`, `macbook-setup-gui`, and the two tools it installs to `/usr/local/bin`: `macbook-trackpad` (trackpad step) and `macbook-keylight` (keyidle step).
+Five files belong together in one folder: `macbook-setup.sh`, `macbook-setup-gui`, `macbook-kernel-mint.py` (builds the drivers on Mint 27), and the two tools it installs to `/usr/local/bin`: `macbook-trackpad` (trackpad step) and `macbook-keylight` (keyidle step).
 
 ```
 bash ./macbook-setup.sh              # everything: drivers & hardware + utilities
@@ -263,21 +293,23 @@ bash ./macbook-setup.sh help         # list of steps
 | | `bluetooth` | Same for the Bluetooth driver |
 | | `camera` | Camera firmware and calibration, facetimehd via DKMS, sleep hook, loads the driver |
 | Utilities | `utils` | All steps of this group |
-| | `trackpad` | Mac-like trackpad curve (`macbook-trackpad` on X11, the Trackpad Curve app on GNOME/Wayland) |
+| | `trackpad` | Trackpad window and Mac-like curve (`macbook-trackpad` on Cinnamon; curve on X11 only; the Trackpad Curve app on GNOME/Wayland) |
 | | `keyidle` | Keyboard light fades out after inactivity, back at the first key |
 | | `grubtheme` | Linux Mint boot menu theme, large text; HiDPI login window on LMDE |
 | Maintenance | `rebuild` | After a kernel update: speakers and Bluetooth for the new kernel |
 | | `status` | Model, kernel, sleep mode, boot parameters, drivers, camera, charge limit, Wi-Fi, keyboard light and its timeout, trackpad, boot theme, programs blocking sleep |
+| | `check-update` | Compares the script's version with the one on GitHub; changes nothing |
 
-**GUI.** `macbook-setup-gui` puts simple windows around the script. Start it once from a terminal (`bash macbook-setup-gui` in the script's folder); it then adds itself to the app menu as **MacBook Setup**. It needs `zenity`, which Mint and Debian normally include.
+**GUI.** `macbook-setup-gui` is one window around the script (Python, GTK 3). Start it once from a terminal (`bash macbook-setup-gui` in the script's folder); it then adds itself to the app menu as **MacBook Setup**. If GTK 3 for Python is missing: `sudo apt install python3-gi gir1.2-gtk-3.0`.
 
-| Window | What it does |
+| Page | What it does |
 | --- | --- |
-| Run setup steps | Tick steps, listed by group; they run in a terminal window, so password prompts, progress and warnings stay visible |
-| Show status | The `status` report |
-| Battery charge limit | A slider from 50 to 100% (80% is the default) |
-| Trackpad curve | Opens the trackpad curve window |
-| Keyboard light timeout | A slider from 0 to 300 seconds (0 = never turn off); asks for your password to save |
+| Overview | The state of each part, and a *Rebuild drivers* button when a kernel update stopped the speakers or Bluetooth. Also shows the version, and checks GitHub for a newer one when the window opens |
+| Setup steps | Tick steps, or *Select what's missing*; they run in a terminal inside the window, so password prompts, progress and warnings stay visible. Without `gir1.2-vte-2.91` a separate terminal opens |
+| Settings | Battery charge limit from 50 to 100% (80% is the default), keyboard light timeout from 0 to 300 seconds (0 = never off; asks for your password), and the trackpad window |
+| Details | The `status` report |
+
+**Publishing a new version.** Raise `VERSION` near the top of `macbook-setup.sh` (the release date, for example `2026.12.30`; a second release that day is `2026.12.30.1`), then push to `main`. Copies with a lower number then report the update.
 
 ## Known issues
 
@@ -287,7 +319,7 @@ bash ./macbook-setup.sh help         # list of steps
 | No sound after muting the startup chime | The firmware seems to set up the speakers while playing the chime | Keep the chime on: no `StartupMute` NVRAM variable |
 | GRUB settings ignored | A line appended to `/etc/default/grub` without a trailing newline merged two settings | Put local settings in `/etc/default/grub.d/90-local.cfg` |
 | Keys and trackpad do not wake the Mac | In deep sleep (S3, LMDE) the SPI keyboard and trackpad are powered off | Open the lid or press the power button |
-| Suspend from the power-button menu wakes up again at once, with the lid open (LMDE, deep sleep, 25 Nov 2026) | Not confirmed. Likely the click on *Suspend*: the Mac sleeps before the trackpad's release event arrives, and that event wakes it. Closing the lid, and `systemctl suspend -i` with the lid open, work fine | Close the lid, choose Suspend in the menu with the arrow keys and Enter, or use a keyboard shortcut for `systemctl suspend -i`. To find the cause: compare `/sys/class/wakeup/*/event_count` before and after an instant wake-up |
+| Sleep started with the lid open (power-button menu or `systemctl suspend -i`) wakes up again after about 3 seconds (Mint 27, 30 Dec 2026; the power-button menu also on LMDE, deep sleep, 25 Nov 2026) | On Mint 27: the lid sensor (`LID0`) wakes the Mac. With only its wake-up switched off, the Mac slept 71 seconds until the power button was pressed; switching off only the keyboard and trackpad did not help. Not tested on LMDE | On Mint 27 the setup script installs a sleep hook, `/usr/lib/systemd/system-sleep/93-lid-wake`, that switches the lid sensor's wake-up off only when the lid is open at that moment, and back on after waking. Wake the Mac with the power button in that case; opening the lid does not wake it, even if you closed it in the meantime. On LMDE: close the lid, or pick Suspend with the keyboard |
 | Sleep with the camera in use | The sleep hook cannot unload a camera that an app still holds | Close video calls and camera apps before closing the lid |
 
 ## Sources
@@ -297,4 +329,4 @@ bash ./macbook-setup.sh help         # list of steps
 - [patjak/facetimehd](https://github.com/patjak/facetimehd): FaceTime HD camera driver
 - [patjak/facetimehd-firmware](https://github.com/patjak/facetimehd-firmware): camera firmware and calibration file extraction
 - [Linux Mint GRUB theme](https://packages.linuxmint.com/pool/main/g/grub2-theme-mint/): `grub2-theme-mint-2k` package
-- [leifliddy/macbook12-audio-driver](https://github.com/leifliddy/macbook12-audio-driver): original Cirrus speaker driver
+- [leifliddy/macbook12-audio-driver](https://github.com/leifliddy/macbook12-audio-driver): original Cirrus speaker driver, and the version used on Mint 27

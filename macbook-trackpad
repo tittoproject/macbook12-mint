@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""macbook-trackpad: Mac-like trackpad acceleration curve for X11 sessions (Cinnamon).
+"""macbook-trackpad: trackpad settings and a Mac-like acceleration curve (Cinnamon).
 
 Applies libinput's custom acceleration profile to the built-in trackpad through
 xinput. The curve is the one from fanks/macbook12-linux's Trackpad Curve app
 (MIT): precise for slow movements, more travel for fast swipes. That app does
 the same on GNOME/Wayland; this tool covers X11, where xinput can set it directly.
+Cinnamon's Wayland session accepts no custom curve; there the window offers Cinnamon's
+own pointer speed. Scrolling and tapping can be set in both.
 
 Commands:
-  macbook-trackpad gui                        window: on/off, three sliders, chart
+  macbook-trackpad gui                        window: speed or curve, scrolling, tapping
   macbook-trackpad apply [SLOW MEDIUM FAST]   save (if given) and apply now
   macbook-trackpad watch                      apply, then keep it applied (login autostart)
   macbook-trackpad on | off                   enable / go back to the desktop's default
@@ -154,6 +156,8 @@ def restore_default(dev):
 
 
 def need_x():
+    if os.environ.get("XDG_SESSION_TYPE") == "wayland":
+        die("needs an X11 session; this one is Wayland. On Cinnamon, log out and pick the session 'Cinnamon'.")
     if not os.environ.get("DISPLAY"):
         die("needs an X11 session (DISPLAY is not set). On GNOME/Wayland use the Trackpad Curve app.")
 
@@ -179,6 +183,8 @@ def cmd_apply(args):
 def cmd_watch(_):
     """Keep the curve applied: after login, sleep/resume, trackpad reconnects, or
     when the desktop resets the profile. Checks every 5 s; exits with the session."""
+    if os.environ.get("XDG_SESSION_TYPE") == "wayland":
+        return                      # nothing to do there; the login autostart runs in every session
     need_x()
     failures, last = 0, None
     while True:
@@ -222,8 +228,8 @@ def cmd_status(_):
     print(f"Settings:  slow {c['slow']:.2f}, medium {c['medium']:.2f}, fast {c['fast']:.2f}"
           f"{'  (defaults)' if c == DEFAULTS else ''}  [{CONF}]")
     print(f"Enabled:   {'no (macbook-trackpad off)' if DISABLED.exists() else 'yes'}")
-    if not os.environ.get("DISPLAY"):
-        print("Active:    unknown (no X11 session)")
+    if not os.environ.get("DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland":
+        print("Active:    no (needs an X11 session)")
         return
     dev = device()
     if not dev:
@@ -234,112 +240,248 @@ def cmd_status(_):
 
 # ---- window (GTK 3) ----
 LABELS = {
-    "slow": ("Slow movements", "Small targets and careful aiming (finger up to about 10 mm/s)"),
-    "medium": ("Medium movements", "Everyday movement across the screen (about 100 mm/s)"),
-    "fast": ("Fast swipes", "From one side of the screen to the other (400 mm/s and faster)"),
+    "slow": ("Slow movements", "Small targets and careful aiming"),
+    "medium": ("Medium movements", "Everyday movement across the screen"),
+    "fast": ("Fast swipes", "From one side of the screen to the other"),
 }
+SWITCHES = (
+    ("natural-scroll", "Natural scrolling", "The page follows your fingers, like on a Mac"),
+    ("tap-to-click", "Tap to click", "Tap instead of pressing the trackpad down"),
+    ("tap-and-drag", "Tap and drag", "Tap, then touch again and move to drag"),
+    ("disable-while-typing", "Ignore the trackpad while typing", "Prevents accidental touches"),
+)
+TOUCHPAD_SCHEMA = "org.cinnamon.desktop.peripherals.touchpad"
 
 
 def cmd_gui(_):
-    need_x()
     try:
         import gi
         gi.require_version("Gtk", "3.0")
-        from gi.repository import Gtk, GLib
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gio, GLib, Gtk
     except (ImportError, ValueError):
         die("the window needs GTK 3 for Python: sudo apt install python3-gi gir1.2-gtk-3.0")
+    x11 = os.environ.get("XDG_SESSION_TYPE") != "wayland" and bool(os.environ.get("DISPLAY"))
+    cinnamon = "Cinnamon" in os.environ.get("XDG_CURRENT_DESKTOP", "")
+    schema = Gio.SettingsSchemaSource.get_default().lookup(TOUCHPAD_SCHEMA, True) if cinnamon else None
+    if not x11 and not schema:
+        die("On GNOME (Wayland) use the Trackpad Curve app; elsewhere this window needs Cinnamon or X11.")
+    if not Gtk.init_check(None)[0]:
+        die("no desktop session found to open the window in")
 
-    win = Gtk.Window(title="Trackpad curve")
+    win = build_window(Gtk, GLib, Gio, x11, schema)
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()
+
+
+def build_window(Gtk, GLib, Gio, x11, schema):
+    win = Gtk.Window(title="Trackpad")
     win.set_default_size(560, -1)
-    win.set_border_width(16)
+    win.set_icon_name("input-touchpad")
+    win.set_border_width(18)
+    outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+    win.add(outer)
+    settings = Gio.Settings.new(TOUCHPAD_SCHEMA) if schema else None
+
+    def text(value, markup=False, dim=False):
+        w = Gtk.Label(xalign=0)
+        (w.set_markup if markup else w.set_text)(value)
+        w.set_line_wrap(True)
+        w.set_max_width_chars(64)
+        if dim:
+            w.get_style_context().add_class("dim-label")
+        return w
+
+    pages = []
+    if x11:
+        pages.append(("curve", "Pointer", curve_page(Gtk, GLib, text)))
+    elif settings:
+        pages.append(("speed", "Pointer", speed_page(Gtk, Gio, text, settings)))
+    if settings:
+        pages.append(("touch", "Scrolling and tapping", touch_page(Gtk, Gio, text, settings, schema)))
+    if len(pages) > 1:
+        # Sized to the page shown, so the short one leaves no empty space
+        stack = Gtk.Stack(vhomogeneous=False)
+        for name, title, page in pages:
+            stack.add_titled(page, name, title)
+        outer.pack_start(Gtk.StackSwitcher(stack=stack, halign=Gtk.Align.CENTER), False, False, 0)
+        outer.pack_start(stack, True, True, 0)
+    else:
+        outer.pack_start(pages[0][2], True, True, 0)
+    return win
+
+
+def speed_page(Gtk, Gio, text, settings):
+    """Cinnamon on Wayland: the desktop's own pointer speed."""
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-    win.add(box)
+    box.pack_start(text("<b>Pointer speed</b>", markup=True), False, False, 0)
+    scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -1, 1, 0.05)
+    scale.set_draw_value(False)
+    scale.set_has_origin(False)
+    for value, name in ((-1, "slower"), (0, "standard"), (1, "faster")):
+        scale.add_mark(value, Gtk.PositionType.BOTTOM, name)
+    settings.bind("speed", scale.get_adjustment(), "value", Gio.SettingsBindFlags.DEFAULT)
+    box.pack_start(scale, False, False, 0)
+    reset = Gtk.Button(label="Standard speed", halign=Gtk.Align.START)
+    reset.connect("clicked", lambda _b: settings.reset("speed"))
+    box.pack_start(reset, False, False, 0)
+    note = text("<b>Looking for the Mac-like curve?</b> Cinnamon's Wayland session does not accept one. "
+                "To use it, log out and pick the session <b>Cinnamon</b> instead of <b>Cinnamon (Wayland)</b>, "
+                "then open this window again.", markup=True)
+    note.set_margin_top(8)
+    box.pack_start(note, False, False, 0)
+    return box
 
-    intro = Gtk.Label(xalign=0)
-    intro.set_line_wrap(True)
-    intro.set_markup(
-        "A Mac-like balance for the trackpad: <b>precise when you move slowly</b>, "
-        "<b>more cursor travel when you swipe fast</b>. It does not copy Apple's exact "
-        "algorithm. When it is off, Cinnamon's own acceleration and speed slider are used.")
-    box.pack_start(intro, False, False, 0)
 
-    use = Gtk.CheckButton(label="Use the Mac-like curve")
-    box.pack_start(use, False, False, 0)
+def touch_page(Gtk, Gio, text, settings, schema):
+    grid = Gtk.Grid(column_spacing=18, row_spacing=14)
+    row = 0
+    for key, name, hint in SWITCHES:
+        if not schema.has_key(key):
+            continue
+        words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+        words.pack_start(text(name), False, False, 0)
+        words.pack_start(text(hint, dim=True), False, False, 0)
+        switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+        switch.get_accessible().set_name(name)
+        settings.bind(key, switch, "active", Gio.SettingsBindFlags.DEFAULT)
+        if key == "tap-and-drag" and schema.has_key("tap-to-click"):
+            settings.bind("tap-to-click", switch, "sensitive", Gio.SettingsBindFlags.GET | Gio.SettingsBindFlags.NO_SENSITIVITY)
+        grid.attach(words, 0, row, 1, 1)
+        grid.attach(switch, 1, row, 1, 1)
+        row += 1
+    return grid
+
+
+def curve_chart(Gtk, factors):
+    """Cursor speed against finger speed: the current curve, and the starting one dashed."""
+    area = Gtk.DrawingArea()
+    area.set_size_request(-1, 130)
+
+    def draw(widget, cr):
+        width, height = widget.get_allocated_width(), widget.get_allocated_height()
+        style = widget.get_style_context()
+        color = style.get_color(style.get_state())
+        found, accent = style.lookup_color("theme_selected_bg_color")
+        top = points(*(RANGES[k][1] for k in ("slow", "medium", "fast")))[-1]
+        start = points(*(DEFAULTS[k] for k in ("slow", "medium", "fast")))
+        left, right, bottom, up = 2, width - 2, height - 20, 4
+
+        def path(values):
+            for n, y in enumerate(values):
+                cr.line_to(left + (right - left) * n / 63, bottom - (bottom - up) * y / top)
+
+        cr.set_source_rgba(color.red, color.green, color.blue, 0.35)
+        cr.set_line_width(1)
+        cr.move_to(left, up)
+        cr.line_to(left, bottom)
+        cr.line_to(right, bottom)
+        cr.stroke()
+        cr.set_dash([4, 4])
+        path(start)
+        cr.stroke()
+        cr.set_dash([])
+        if found and widget.is_sensitive():
+            cr.set_source_rgba(accent.red, accent.green, accent.blue, 1)
+        cr.set_line_width(2.5)
+        path(points(*factors()))
+        cr.stroke()
+        cr.set_source_rgba(color.red, color.green, color.blue, 0.65)
+        cr.set_font_size(11)
+        cr.move_to(left + 6, up + 11)
+        cr.show_text("Cursor speed")
+        words = "Finger speed"
+        cr.move_to(right - cr.text_extents(words).width - 4, height - 5)
+        cr.show_text(words)
+        cr.move_to(left, height - 5)
+        cr.show_text("Dashed: starting values")
+        return False
+    area.connect("draw", draw)
+    return area
+
+
+def curve_page(Gtk, GLib, text):
+    """X11: the Mac-like curve with its three sliders."""
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    top = Gtk.Box(spacing=18)
+    words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    words.pack_start(text("<b>Mac-like curve</b>", markup=True), False, False, 0)
+    words.pack_start(text("Precise when you move slowly, more cursor travel when you swipe fast. "
+                          "When off, the desktop's own speed setting is used.", dim=True), False, False, 0)
+    use = Gtk.Switch(valign=Gtk.Align.CENTER)
+    use.get_accessible().set_name("Mac-like curve")
+    top.pack_start(words, True, True, 0)
+    top.pack_end(use, False, False, 0)
+    box.pack_start(top, False, False, 0)
+
+    scales, values = {}, {}
+    chart = None
+    try:
+        import gi
+        gi.require_foreign("cairo")
+        chart = curve_chart(Gtk, lambda: [scales[k].get_value() for k in ("slow", "medium", "fast")])
+        box.pack_start(chart, False, False, 0)
+    except ImportError:
+        pass                        # python3-gi-cairo missing: the window works without the drawing
 
     grid = Gtk.Grid(column_spacing=12, row_spacing=2)
-    box.pack_start(grid, False, False, 4)
-    scales, values = {}, {}
+    box.pack_start(grid, False, False, 0)
     for row, key in enumerate(("slow", "medium", "fast")):
         title, hint = LABELS[key]
-        lo, hi = RANGES[key]
-        name = Gtk.Label(xalign=0)
-        name.set_markup(f"<b>{title}</b>")
+        name = text(f"<b>{title}</b>", markup=True)
         if row:
-            name.set_margin_top(10)
-        sub = Gtk.Label(label=hint, xalign=0)
-        sub.get_style_context().add_class("dim-label")
-        sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, 0.01)
-        sc.set_draw_value(False)
-        sc.set_hexpand(True)
-        sc.add_mark(DEFAULTS[key], Gtk.PositionType.BOTTOM, "starting value")
-        ends = Gtk.Box(spacing=0)
-        less = Gtk.Label(label="less travel", xalign=0)
-        more = Gtk.Label(label="more travel", xalign=1)
-        for w in (less, more):
-            w.get_style_context().add_class("dim-label")
-        ends.pack_start(less, True, True, 0)
-        ends.pack_end(more, True, True, 0)
-        val = Gtk.Label(xalign=1, width_chars=7)
-        grid.attach(name, 0, row * 4, 2, 1)
-        grid.attach(sub, 0, row * 4 + 1, 2, 1)
-        grid.attach(sc, 0, row * 4 + 2, 1, 1)
-        grid.attach(val, 1, row * 4 + 2, 1, 1)
-        grid.attach(ends, 0, row * 4 + 3, 1, 1)
-        scales[key], values[key] = sc, val
+            name.set_margin_top(8)
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, *RANGES[key], 0.01)
+        scale.set_draw_value(False)
+        scale.set_hexpand(True)
+        scale.set_tooltip_text("Left: less cursor travel. Right: more.")
+        scale.add_mark(DEFAULTS[key], Gtk.PositionType.BOTTOM, None)
+        value = Gtk.Label(xalign=1, width_chars=5)
+        grid.attach(name, 0, row * 3, 2, 1)
+        grid.attach(text(hint, dim=True), 0, row * 3 + 1, 2, 1)
+        grid.attach(scale, 0, row * 3 + 2, 1, 1)
+        grid.attach(value, 1, row * 3 + 2, 1, 1)
+        scales[key], values[key] = scale, value
 
-    status = Gtk.Label(xalign=0)
-    box.pack_start(status, False, False, 0)
-
-    buttons = Gtk.Box(spacing=8)
-    reset = Gtk.Button(label="Starting curve")
-    close = Gtk.Button(label="Close")
-    buttons.pack_start(reset, False, False, 0)
-    buttons.pack_end(close, False, False, 0)
-    box.pack_start(buttons, False, False, 4)
+    bottom = Gtk.Box(spacing=8)
+    status = text("")
+    reset = Gtk.Button(label="Starting values")
+    bottom.pack_start(status, True, True, 0)
+    bottom.pack_end(reset, False, False, 0)
+    box.pack_start(bottom, False, False, 0)
 
     state = {"loading": True, "pending": None}
 
     def show_values():
-        for k, sc in scales.items():
-            v = sc.get_value()
-            values[k].set_text(f"{v:.2f}" + ("" if abs(v - DEFAULTS[k]) > 0.005 else " ✓"))
+        for k, scale in scales.items():
+            values[k].set_text(f"{scale.get_value():.2f}")
+        if chart:
+            chart.queue_draw()
 
     def refresh_status():
         dev = device()
         if not dev:
-            status.set_markup("<b>Trackpad not found.</b>")
-        elif is_custom(dev):
-            status.set_markup("Now active: <b>Mac-like curve</b>")
+            status.set_text("Trackpad not found.")
         else:
-            status.set_markup("Now active: <b>Cinnamon's default acceleration</b>")
+            status.set_text("The Mac-like curve is active." if is_custom(dev) else "The desktop's own speed is active.")
 
     def apply_now():
         state["pending"] = None
-        c = {k: round(sc.get_value(), 3) for k, sc in scales.items()}
+        c = {k: round(scale.get_value(), 3) for k, scale in scales.items()}
         try:
             write_conf(c)
             dev = device()
             if dev and use.get_active():
-                if DISABLED.exists():
-                    DISABLED.unlink()
+                DISABLED.unlink(missing_ok=True)
                 apply_curve(dev, c)
-        except (RuntimeError, ValueError, SystemExit) as e:
+        except (RuntimeError, ValueError, OSError, SystemExit) as e:
             status.set_text(f"Could not apply: {e}")
             return False
         refresh_status()
         return False
 
-    def on_slider(_sc):
+    def on_slider(_scale):
         show_values()
         if state["loading"]:
             return
@@ -347,47 +489,51 @@ def cmd_gui(_):
             GLib.source_remove(state["pending"])
         state["pending"] = GLib.timeout_add(250, apply_now)   # apply shortly after dragging stops
 
-    def on_toggle(btn):
-        for sc in scales.values():
-            sc.set_sensitive(btn.get_active())
-        reset.set_sensitive(btn.get_active())
+    def on_toggle(*_):
+        on = use.get_active()
+        for w in (*scales.values(), reset, *([chart] if chart else [])):
+            w.set_sensitive(on)
         if state["loading"]:
             return
-        if btn.get_active():
-            if DISABLED.exists():
-                DISABLED.unlink()
+        if on:
             apply_now()
-        else:
-            CONF_DIR.mkdir(parents=True, exist_ok=True)
-            DISABLED.touch()
-            dev = device()
-            if dev:
-                restore_default(dev)
-            refresh_status()
+            return
+        if state["pending"]:
+            GLib.source_remove(state["pending"])
+            apply_now()             # keep a slider change made just before switching off
+        CONF_DIR.mkdir(parents=True, exist_ok=True)
+        DISABLED.touch()
+        dev = device()
+        if dev:
+            restore_default(dev)
+        refresh_status()
 
     def on_reset(_b):
-        for k, sc in scales.items():
-            sc.set_value(DEFAULTS[k])
+        for k, scale in scales.items():
+            scale.set_value(DEFAULTS[k])
+
+    def on_destroy(_w):
+        if state["pending"]:
+            GLib.source_remove(state["pending"])
+            apply_now()             # closed within the short delay: still save the change
 
     c = read_conf()
-    for k, sc in scales.items():
-        sc.set_value(c[k])
-        sc.connect("value-changed", on_slider)
+    for k, scale in scales.items():
+        scale.set_value(c[k])
+        scale.connect("value-changed", on_slider)
     use.set_active(not DISABLED.exists())
-    use.connect("toggled", on_toggle)
+    use.connect("notify::active", on_toggle)
     reset.connect("clicked", on_reset)
-    close.connect("clicked", lambda _b: win.close())
-    win.connect("destroy", Gtk.main_quit)
-    on_toggle(use)
+    box.connect("destroy", on_destroy)
+    on_toggle()
     show_values()
     state["loading"] = False
     dev = device()
     if use.get_active() and dev and not is_custom(dev):
-        apply_now()                     # ticked but not active (e.g. reset by the desktop)
+        apply_now()                     # on but not active (e.g. reset by the desktop)
     else:
         refresh_status()
-    win.show_all()
-    Gtk.main()
+    return box
 
 
 COMMANDS = {"gui": cmd_gui, "apply": cmd_apply, "watch": cmd_watch, "on": cmd_on, "off": cmd_off, "status": cmd_status}
